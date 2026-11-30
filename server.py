@@ -96,6 +96,11 @@ def tg_send(chat_id, text, parse_mode="HTML", reply_markup=None):
             res_data = r.json()
 
         ok = res_data.get("ok", False)
+        if not ok:
+            record_debug_log("tg_send_failed", {"chat_id": chat_id, "res": res_data})
+            logger.warning(f"tg_send failed for {chat_id}: {res_data}")
+        else:
+            record_debug_log("tg_send_ok", {"chat_id": chat_id, "text": text[:35]})
         # Sync bot reply to ChateChat Inbox in real-time
         sync_to_chatechat_inbox(chat_id, text, bot_name="Salone4D AI")
         return ok
