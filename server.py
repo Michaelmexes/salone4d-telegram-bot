@@ -671,8 +671,12 @@ def webhook():
 def webhook_debug():
     token = get_chatechat_token()
     token_suffix = token[-6:] if token else "None"
+    s_token = getattr(config, "BOT_TOKEN", None) or os.getenv("BOT_TOKEN", "")
+    s_suffix = s_token[-6:] if s_token else "None"
     return jsonify({
         "status": "ok",
+        "salone_bot_configured": bool(s_token),
+        "salone_bot_suffix": s_suffix,
         "token_configured": bool(token),
         "token_suffix": token_suffix,
         "logs_count": len(DEBUG_WEBHOOK_LOGS),
