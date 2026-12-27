@@ -60,6 +60,7 @@ BASE_HEADERS = {
     "Accept": "application/json",
     "Accept-Language": "my",
     "User-Agent": "Mozilla/5.0",
+    "Connection": "close",
 }
 
 
@@ -70,28 +71,32 @@ def _api_base() -> str:
     ).rstrip("/")
 
 
+def _sanitize_env(val) -> str:
+    return str(val or "").strip().strip("'\"")
+
+
 def _get_group_id(chat_id: str = None) -> str:
     if chat_id:
-        return str(chat_id).strip()
-    return str(
+        return _sanitize_env(chat_id)
+    return _sanitize_env(
         getattr(config, "WINNER_GROUP_ID", "")
         or os.getenv("WINNER_GROUP_ID", "")
-    ).strip()
+    )
 
 
 def _get_credentials() -> tuple[str, str, str]:
-    phone = str(
+    phone = _sanitize_env(
         getattr(config, "SALONE4D_SITE_PHONE", "")
         or os.getenv("SALONE4D_SITE_PHONE", "")
-    ).strip()
-    password = str(
+    )
+    password = _sanitize_env(
         getattr(config, "SALONE4D_SITE_PASSWORD", "")
         or os.getenv("SALONE4D_SITE_PASSWORD", "")
-    ).strip()
-    static_token = str(
+    )
+    static_token = _sanitize_env(
         getattr(config, "SALONE4D_SITE_TOKEN", "")
         or os.getenv("SALONE4D_SITE_TOKEN", "")
-    ).strip()
+    )
     return phone, password, static_token
 
 
@@ -137,8 +142,10 @@ def is_configured() -> dict:
     """Credential မဖော်ပြဘဲ configuration အခြေအနေကို ပြန်ပေးသည်"""
     phone, password, static_token = _get_credentials()
     group_id = _get_group_id()
+    group_id_hint = f"len={len(group_id)}, starts={group_id[:4]}..." if group_id else ""
     return {
         "group_configured": bool(group_id),
+        "group_id_hint": group_id_hint,
         "auth_configured": bool((phone and password) or static_token),
         "delay_mins": _delay_mins(),
     }
@@ -171,6 +178,7 @@ def get_auth_token(force_refresh: bool = False) -> str:
             "password": password,
         }
         try:
+            _set_run_status(step="login")
             resp = requests.post(login_url, json=payload, headers=BASE_HEADERS, timeout=HTTP_TIMEOUT)
             _set_run_status(login_status=resp.status_code)
             if resp.status_code != 200:
@@ -237,20 +245,25 @@ def fetch_site_latest_result() -> dict:
     """Login မလိုဘဲ salone4d.com မှ latest-result ကို ဆွဲယူသည်"""
     url = f"{_api_base()}/four-d/game/latest-result"
     try:
+        _set_run_status(step="fetch_latest_result")
         resp = requests.get(url, headers=BASE_HEADERS, timeout=HTTP_TIMEOUT)
+        _set_run_status(latest_result_status=resp.status_code)
         if resp.status_code != 200:
             logger.error(f"fetch_site_latest_result failed: HTTP {resp.status_code} ({resp.text[:160]})")
+            _set_run_status(last_error=f"latest_result_http_{resp.status_code}: {resp.text[:160]}")
             return None
         payload = resp.json()
         data = payload.get("data") if isinstance(payload, dict) else None
         return data if isinstance(data, dict) else None
     except Exception as e:
         logger.error(f"fetch_site_latest_result error: {e}")
+        _set_run_status(last_error=f"latest_result_exception: {str(e)[:160]}")
         return None
 
 
 def fetch_latest_game_and_winners() -> tuple:
     """နောက်ဆုံးပွဲစဉ် game object နှင့် winners sections စာရင်းကို ဆွဲယူသည်"""
+    _set_run_status(step="fetch_games")
     games_res = _auth_get("four-d/game/latest-game-dates", status_key="games_status")
     games = games_res.get("data") if isinstance(games_res, dict) else None
     if not isinstance(games, list) or not games:
@@ -263,6 +276,7 @@ def fetch_latest_game_and_winners() -> tuple:
         logger.warning(f"Latest game entry missing id: {latest_game}")
         return None, None
 
+    _set_run_status(step="fetch_winners")
     winners_res = _auth_get(f"four-d/game/{game_id}/winners", status_key="winners_status")
     if not isinstance(winners_res, dict) or "data" not in winners_res:
         logger.warning(f"Failed to fetch winners for game_id={game_id}.")
@@ -356,6 +370,28 @@ def _build_header(latest_game: dict, latest_result: dict = None, part_idx: int =
     return "\n".join(lines)
 
 
+def _format_prize_label(raw_label: str) -> str:
+    """API prize type ကို မြန်မာ + အင်္ဂလိပ် label အဖြစ် လှပစွာ ပြောင်းသည်"""
+    cleaned = str(raw_label or "Prize").strip()
+    low = cleaned.lower()
+    mapping = {
+        "first": "ပထမဆု (1st Prize)",
+        "1st": "ပထမဆု (1st Prize)",
+        "1st prize": "ပထမဆု (1st Prize)",
+        "second": "ဒုတိယဆု (2nd Prize)",
+        "2nd": "ဒုတိယဆု (2nd Prize)",
+        "2nd prize": "ဒုတိယဆု (2nd Prize)",
+        "third": "တတိယဆု (3rd Prize)",
+        "3rd": "တတိယဆု (3rd Prize)",
+        "3rd prize": "တတိယဆု (3rd Prize)",
+        "starter": "အထူးဆု (Starter)",
+        "starter prize": "အထူးဆု (Starter)",
+        "consolation": "နှစ်သိမ့်ဆု (Consolation)",
+        "consolation prize": "နှစ်သိမ့်ဆု (Consolation)",
+    }
+    return mapping.get(low, cleaned)
+
+
 def format_winner_messages(latest_game: dict, sections: list, latest_result: dict = None) -> list:
     """
     Salone4D website winners စာရင်းကို Telegram HTML messages များအဖြစ် ဖန်တီးသည်
@@ -374,7 +410,7 @@ def format_winner_messages(latest_game: dict, sections: list, latest_result: dic
             continue
 
         prize_type_raw = str(sec.get("result_number_type") or "Prize").strip()
-        prize_type = html.escape(prize_type_raw)
+        prize_type = html.escape(_format_prize_label(prize_type_raw))
         result_num = html.escape(_space_number(sec.get("result_number", "")))
         emoji = _prize_emoji(prize_type_raw)
 
@@ -504,6 +540,17 @@ def send_group_messages(messages: list, chat_id: str = None) -> bool:
                 resp = requests.post(url, json=payload, timeout=HTTP_TIMEOUT)
 
             data = resp.json() if resp.content else {}
+
+            # Auto-handle Telegram Supergroup migration (migrate_to_chat_id)
+            migrate_id = (data.get("parameters") or {}).get("migrate_to_chat_id") if isinstance(data, dict) else None
+            if not data.get("ok") and migrate_id:
+                target = str(migrate_id)
+                payload["chat_id"] = target
+                _set_run_status(migrated_chat_id=target)
+                logger.info(f"Telegram migrated group to supergroup ID {target}; retrying chunk {i + 1}...")
+                resp = requests.post(url, json=payload, timeout=HTTP_TIMEOUT)
+                data = resp.json() if resp.content else {}
+
             if not data.get("ok"):
                 logger.warning(f"Group sendMessage HTML failed ({data.get('description')}). Retrying plain text...")
                 payload.pop("parse_mode", None)
@@ -617,22 +664,25 @@ def post_latest_site_winners(force: bool = False, chat_id: str = None, dry_run: 
         LAST_RUN_STATUS.clear()
         LAST_RUN_STATUS.update({
             "state": "running",
+            "step": "init",
             "dry_run": bool(dry_run),
             "started_at": _now_mmt_str(),
             "finished_at": None,
+            "latest_result_status": None,
             "login_status": None,
             "games_status": None,
             "winners_status": None,
             "total_winners": 0,
             "chunks": 0,
             "sent_chunks": 0,
+            "migrated_chat_id": None,
             "last_error": None,
             "result": None,
         })
 
     def _finish(res: dict, state: str = None) -> dict:
         final_state = state or ("done" if res.get("ok") else "error")
-        _set_run_status(state=final_state, finished_at=_now_mmt_str(), result=res)
+        _set_run_status(state=final_state, step="done", finished_at=_now_mmt_str(), result=res)
         return res
 
     target_group = _get_group_id(chat_id)
@@ -655,6 +705,7 @@ def post_latest_site_winners(force: bool = False, chat_id: str = None, dry_run: 
         clear_pending_draw()
         return _finish({"ok": True, "skipped": True, "reason": "already_posted", "key": key})
 
+    _set_run_status(step="format")
     total_winners = _count_winners(sections)
     messages = format_winner_messages(latest_game, sections, latest_result)
     _set_run_status(total_winners=total_winners, chunks=len(messages))
@@ -669,6 +720,7 @@ def post_latest_site_winners(force: bool = False, chat_id: str = None, dry_run: 
             "preview": messages[0][:300] if messages else "",
         })
 
+    _set_run_status(step="send_telegram")
     sent = send_group_messages(messages, chat_id=target_group)
     if not sent:
         return _finish({
