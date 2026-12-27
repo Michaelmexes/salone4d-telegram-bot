@@ -134,6 +134,13 @@ def check_and_post_draw_result():
 
             # Result ထွက်ပြီး ၅ မိနစ် (300 စက္ကန့်) အကြာတွင် Lucky Winners post စစ်ဆေးတင်မည်
             schedule_winner_check(result_data, delay_seconds=300)
+
+            # Result ထွက်ပြီး မိနစ် ၂၀ အကြာတွင် www.salone4d.com မှ အနိုင်ရသူစာရင်းကို Telegram Group သို့ ပို့မည်
+            try:
+                import site_winner_poster
+                site_winner_poster.schedule_site_winner_post(result_data)
+            except Exception as e:
+                logger.error(f"Failed to schedule site winner post: {e}")
         else:
             logger.error(f"❌ Failed to send Official 4D Result for {current_draw_no}.")
     else:
@@ -179,6 +186,15 @@ def app_download_job():
         logger.error(f"❌ Error in app_download_job: {e}")
 
 
+def site_winners_safety_job():
+    """Draw နေ့များတွင် salone4d.com winners စာရင်း မပျက်ကွက်စေရန် ၅ မိနစ်တစ်ကြိမ် Safety-Net စစ်ဆေးခြင်း"""
+    try:
+        import site_winner_poster
+        site_winner_poster.check_and_post_site_winners_if_due(force=False)
+    except Exception as e:
+        logger.error(f"❌ Error in site_winners_safety_job: {e}")
+
+
 def start():
     """Master Scheduler စတင်လည်ပတ်ခြင်း"""
     logger.info("=" * 60)
@@ -196,7 +212,11 @@ def start():
     interval = getattr(config, 'RESULT_CHECK_INTERVAL_MINS', 2)
     schedule.every(interval).minutes.do(check_and_post_draw_result)
 
+    # 4. Result ထွက်ပြီး မိနစ် ၂၀ အကြာ salone4d.com winners group post safety-net check
+    schedule.every(5).minutes.do(site_winners_safety_job)
+
     logger.info(f"   3. Official Draw Result Check  : Every {interval} mins (5:45 PM - 7:00 PM on Wed, Sat, Sun)")
+    logger.info(f"   4. Site Winners Group Safety   : Every 5 mins (+{getattr(config, 'SITE_WINNER_DELAY_MINS', 20)} mins after result)")
     logger.info("=" * 60)
     logger.info("✅ All tasks scheduled. Listening for events... (Press Ctrl+C to stop)")
 
@@ -228,5 +248,9 @@ if __name__ == '__main__':
                 bot.send_message(post)
             else:
                 print("No matching winners found for latest draw.")
+    elif len(sys.argv) > 1 and sys.argv[1] == '--site-winners-now':
+        # www.salone4d.com winners list ကို Telegram Group သို့ ချက်ချင်း စမ်းပို့လိုပါက
+        import site_winner_poster
+        print(site_winner_poster.post_latest_site_winners(force=True))
     else:
         start()

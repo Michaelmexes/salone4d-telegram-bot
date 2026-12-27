@@ -198,6 +198,13 @@ def handle_support(chat_id):
     text = TEXTS["viber"]
     tg_send(chat_id, text, reply_markup=SUPPORT_KB)
 
+def handle_groupid(chat_id):
+    text = (
+        f"🆔 <b>Chat / Group ID:</b> <code>{chat_id}</code>\n\n"
+        "ဤ ID ကို Render Environment Variable ရှိ <code>WINNER_GROUP_ID</code> တွင် ထည့်သွင်းနိုင်ပါသည်ခင်ဗျာ။"
+    )
+    tg_send(chat_id, text)
+
 def handle_reset(chat_id):
     try:
         import memory_manager
@@ -291,6 +298,18 @@ def run_bot():
                     handle_cb(cb["message"]["chat"]["id"], cb["message"]["message_id"], cb["id"], cb["data"])
                 elif msg:
                     chat_id = msg["chat"]["id"]
+                    chat_type = msg.get("chat", {}).get("type", "private")
+                    is_group = chat_type in ("group", "supergroup")
+
+                    # In groups, only respond to explicit '/' commands (e.g., /groupid) to avoid spamming
+                    if is_group:
+                        if msg.get("text"):
+                            t = msg["text"].strip()
+                            cmd = t.split()[0].split("@")[0].lower() if t.startswith("/") else ""
+                            if cmd == "/groupid":
+                                handle_groupid(chat_id)
+                        continue
+
                     # Photo or Document (slip) detection
                     if msg.get("photo") or msg.get("document"):
                         handover_msg = getattr(
@@ -303,7 +322,7 @@ def run_bot():
 
                     if msg.get("text"):
                         t = msg["text"].strip()
-                        cmd = t.split()[0].lower() if t.startswith("/") else ""
+                        cmd = t.split()[0].split("@")[0].lower() if t.startswith("/") else ""
                         if cmd == "/start":
                             handle_start(chat_id)
                         elif cmd == "/applink":
@@ -312,6 +331,8 @@ def run_bot():
                             handle_appguide(chat_id)
                         elif cmd == "/support":
                             handle_support(chat_id)
+                        elif cmd == "/groupid":
+                            handle_groupid(chat_id)
                         elif cmd in ("/reset", "/newchat"):
                             handle_reset(chat_id)
                         elif t.startswith("/"):
@@ -566,9 +587,12 @@ def _process_salone4d_update(u):
                 handle_cb(chat_id, msg_id, cb_id, data)
                 return
 
-        # 2. Handle photo or document (payment slip) -> Handover
+        # 2. Handle photo or document (payment slip) -> Handover (private chats only)
         msg = u.get("message") or u.get("edited_message")
-        if isinstance(msg, dict):
+        chat_type = msg.get("chat", {}).get("type", "private") if isinstance(msg, dict) else "private"
+        is_group = chat_type in ("group", "supergroup")
+
+        if isinstance(msg, dict) and not is_group:
             chat_id = msg.get("chat", {}).get("id")
             if msg.get("photo") or msg.get("document"):
                 handover_msg = getattr(
@@ -585,7 +609,12 @@ def _process_salone4d_update(u):
         if not chat_id or not text:
             return
 
-        cmd = text.split()[0].lower() if text.startswith("/") else ""
+        cmd = text.split()[0].split("@")[0].lower() if text.startswith("/") else ""
+        if is_group:
+            if cmd == "/groupid":
+                handle_groupid(chat_id)
+            return
+
         if cmd == "/start":
             handle_start(chat_id)
         elif cmd == "/applink":
@@ -594,6 +623,8 @@ def _process_salone4d_update(u):
             handle_appguide(chat_id)
         elif cmd == "/support":
             handle_support(chat_id)
+        elif cmd == "/groupid":
+            handle_groupid(chat_id)
         elif cmd in ("/reset", "/newchat"):
             handle_reset(chat_id)
         elif text.startswith("/"):
@@ -673,10 +704,16 @@ def webhook_debug():
     token_suffix = token[-6:] if token else "None"
     s_token = getattr(config, "BOT_TOKEN", None) or os.getenv("BOT_TOKEN", "")
     s_suffix = s_token[-6:] if s_token else "None"
+    try:
+        import site_winner_poster
+        sw_cfg = site_winner_poster.is_configured()
+    except Exception:
+        sw_cfg = {"group_configured": False, "auth_configured": False, "delay_mins": 20}
     return jsonify({
         "status": "ok",
         "salone_bot_configured": bool(s_token),
         "salone_bot_suffix": s_suffix,
+        "site_winner_configured": sw_cfg,
         "token_configured": bool(token),
         "token_suffix": token_suffix,
         "logs_count": len(DEBUG_WEBHOOK_LOGS),
@@ -794,6 +831,14 @@ def draw_job():
         logger.error(f"Draw job failed: {e}", exc_info=True)
 
 
+def site_winners_job():
+    try:
+        import site_winner_poster
+        site_winner_poster.check_and_post_site_winners_if_due(force=False)
+    except Exception as e:
+        logger.error(f"Site winners job failed: {e}", exc_info=True)
+
+
 
 def schedule_winner_check(result_data: dict, delay_seconds: int = 300):
     """Result ထွက်ပြီး သတ်မှတ်စက္ကန့်အကြာတွင် Lucky Winner post စစ်ဆေးတင်သည်"""
@@ -819,11 +864,17 @@ def schedule_winner_check(result_data: dict, delay_seconds: int = 300):
 @app.route("/")
 def index():
     cc_token = get_chatechat_token()
+    try:
+        import site_winner_poster
+        sw_cfg = site_winner_poster.is_configured()
+    except Exception:
+        sw_cfg = {"group_configured": False, "auth_configured": False, "delay_mins": 20}
     return jsonify({
         "status": "running",
         "bot": config.CHANNEL_ID,
         "chatechat_configured": bool(cc_token),
         "chatechat_token_suffix": cc_token[-6:] if cc_token else "None",
+        "site_winner_configured": sw_cfg,
         "time": datetime.now(MYANMAR_TZ).isoformat(),
         "scheduled_posts": {"hot_numbers": config.POST_TIME,
             "draw_check": f"{config.RESULT_CHECK_INTERVAL_MINS} mins (5:45-7PM Wed/Sat/Sun)"}})
@@ -864,6 +915,19 @@ def trig_winner():
     return jsonify({"status": "ok"})
 
 
+@app.route("/trigger/site-winners", methods=["POST", "GET"])
+def trig_site_winners():
+    import site_winner_poster
+    if request.method == "GET":
+        info = site_winner_poster.is_configured()
+        info["last_posted_key"] = site_winner_poster.get_last_posted_key()
+        info["pending_draw"] = site_winner_poster.load_pending_draw()
+        return jsonify({"status": "ok", **info}), 200
+    res = site_winner_poster.post_latest_site_winners(force=True)
+    code = 200 if res.get("ok") else 400
+    return jsonify(res), code
+
+
 @app.route("/config/chatechat", methods=["POST", "GET"])
 def config_chatechat():
     if request.method == "POST":
@@ -886,6 +950,7 @@ try:
     app_h, app_m = getattr(config, 'APP_POST_TIME', '10:30').split(":")
     scheduler.add_job(app_job, CronTrigger(hour=int(app_h), minute=int(app_m), timezone=MYANMAR_TZ), id="app_dl", replace_existing=True)
     scheduler.add_job(draw_job, CronTrigger(minute=f"*/{config.RESULT_CHECK_INTERVAL_MINS}", hour="17-19", timezone=MYANMAR_TZ), id="d", replace_existing=True)
+    scheduler.add_job(site_winners_job, CronTrigger(minute="*/5", hour="17-21", timezone=MYANMAR_TZ), id="site_winners", replace_existing=True)
     scheduler.start()
     logger.info("Scheduler started!")
 except Exception as e:

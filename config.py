@@ -207,6 +207,16 @@ APP_POST_TIME = os.getenv("APP_POST_TIME", "10:30")
 APP_POST_INTERVAL_DAYS = int(os.getenv("APP_POST_INTERVAL_DAYS", "2"))
 LAST_POSTED_APP_FILE = "data/last_posted_app_download.txt"
 
+# ၄။ Website Winners Auto-Post Settings (www.salone4d.com မှ အနိုင်ရသူစာရင်းကို 4D Result ထွက်ပြီး မိနစ် ၂၀ အကြာ Group သို့ ပို့ရန်)
+SALONE4D_SITE_API_URL = os.getenv("SALONE4D_SITE_API_URL", "https://api.salone4d.com/api/v1").rstrip("/")
+SALONE4D_SITE_PHONE = os.getenv("SALONE4D_SITE_PHONE", "").strip()
+SALONE4D_SITE_PASSWORD = os.getenv("SALONE4D_SITE_PASSWORD", "").strip()
+SALONE4D_SITE_TOKEN = os.getenv("SALONE4D_SITE_TOKEN", "").strip()
+WINNER_GROUP_ID = os.getenv("WINNER_GROUP_ID", "").strip()
+SITE_WINNER_DELAY_MINS = int(os.getenv("SITE_WINNER_DELAY_MINS", "20"))
+LAST_POSTED_SITE_WINNER_FILE = "data/last_posted_site_winner_draw.txt"
+PENDING_SITE_WINNER_FILE = "data/pending_site_winner.json"
+
 # ==========================================
 # Myanmar Locale
 # ==========================================

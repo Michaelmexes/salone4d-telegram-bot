@@ -219,6 +219,19 @@ def trig_applink():
     return jsonify({"status": "ok", "action": "app_download_triggered"})
 
 
+@flask_app.route("/trigger/site-winners", methods=["POST", "GET"])
+def trig_site_winners():
+    import site_winner_poster
+    if request.method == "GET":
+        info = site_winner_poster.is_configured()
+        info["last_posted_key"] = site_winner_poster.get_last_posted_key()
+        info["pending_draw"] = site_winner_poster.load_pending_draw()
+        return jsonify({"status": "ok", **info}), 200
+    res = site_winner_poster.post_latest_site_winners(force=True)
+    code = 200 if res.get("ok") else 400
+    return jsonify(res), code
+
+
 def run_flask_server(port: int):
     """Run lightweight Flask web server."""
     # Suppress werkzeug request access logging to keep console clean
