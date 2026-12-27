@@ -379,13 +379,12 @@ def _build_header(latest_game: dict, latest_result: dict = None, part_idx: int =
     elif isinstance(latest_game, dict) and latest_game.get("draw_number"):
         draw_no = f"Draw No. {latest_game.get('draw_number')}"
 
-    meta_parts = [p for p in (date_str, draw_no) if p]
-    meta_line = f"📅 {' • '.join(meta_parts)}" if meta_parts else ""
-
     lines = [title]
-    if meta_line:
-        lines.append(meta_line)
-    lines.append("────────────────────")
+    if date_str:
+        lines.append(f"📅 {date_str}")
+    if draw_no:
+        lines.append(f"🔢 {draw_no}")
+    lines.append("──────────────")
     return "\n".join(lines)
 
 
@@ -394,19 +393,22 @@ def _format_prize_label(raw_label: str) -> str:
     cleaned = str(raw_label or "Prize").strip()
     low = cleaned.lower()
     mapping = {
-        "first": "ပထမဆု (1st Prize)",
-        "1st": "ပထမဆု (1st Prize)",
-        "1st prize": "ပထမဆု (1st Prize)",
-        "second": "ဒုတိယဆု (2nd Prize)",
-        "2nd": "ဒုတိယဆု (2nd Prize)",
-        "2nd prize": "ဒုတိယဆု (2nd Prize)",
-        "third": "တတိယဆု (3rd Prize)",
-        "3rd": "တတိယဆု (3rd Prize)",
-        "3rd prize": "တတိယဆု (3rd Prize)",
+        "first": "ပထမဆု",
+        "1st": "ပထမဆု",
+        "1st prize": "ပထမဆု",
+        "second": "ဒုတိယဆု",
+        "2nd": "ဒုတိယဆု",
+        "2nd prize": "ဒုတိယဆု",
+        "third": "တတိယဆု",
+        "3rd": "တတိယဆု",
+        "3rd prize": "တတိယဆု",
         "starter": "အထူးဆု (Starter)",
         "starter prize": "အထူးဆု (Starter)",
+        "con": "နှစ်သိမ့်ဆု (Consolation)",
         "consolation": "နှစ်သိမ့်ဆု (Consolation)",
         "consolation prize": "နှစ်သိမ့်ဆု (Consolation)",
+        "round": "အပတ်လည်ဆု (Round)",
+        "round prize": "အပတ်လည်ဆု (Round)",
     }
     return mapping.get(low, cleaned)
 
@@ -418,7 +420,6 @@ def format_winner_messages(latest_game: dict, sections: list, latest_result: dic
     """
     sections = sections or []
     total_winners = 0
-    total_amount = 0
     blocks = []
 
     for sec in sections:
@@ -430,10 +431,14 @@ def format_winner_messages(latest_game: dict, sections: list, latest_result: dic
 
         prize_type_raw = str(sec.get("result_number_type") or "Prize").strip()
         prize_type = html.escape(_format_prize_label(prize_type_raw))
-        result_num = html.escape(_space_number(sec.get("result_number", "")))
+        raw_num = str(sec.get("result_number") or "").strip()
+        result_num = html.escape(raw_num)
         emoji = _prize_emoji(prize_type_raw)
 
-        sec_header = f"\n{emoji} <b>{prize_type}</b> — 【 <b>{result_num}</b> 】"
+        if result_num:
+            sec_header = f"\n{emoji} <b>{prize_type}</b> — 【<b>{result_num}</b>】"
+        else:
+            sec_header = f"\n{emoji} <b>{prize_type}</b>"
         sec_lines = [sec_header]
         for idx, w in enumerate(winners, start=1):
             if not isinstance(w, dict):
@@ -441,7 +446,6 @@ def format_winner_messages(latest_game: dict, sections: list, latest_result: dic
             name = html.escape(str(w.get("full_name") or w.get("name") or "Winner").strip())
             amount = _parse_amount(w.get("win_amount"))
             total_winners += 1
-            total_amount += amount
             sec_lines.append(f"   {idx}. <b>{name}</b> — {amount:,} Ks")
 
         if len(sec_lines) > 1:
@@ -457,9 +461,8 @@ def format_winner_messages(latest_game: dict, sections: list, latest_result: dic
         ]
 
     footer = (
-        "\n────────────────────\n"
-        f"👥 စုစုပေါင်း အနိုင်ရသူ: <b>{total_winners} ဦး</b>\n"
-        f"💰 စုစုပေါင်း ဆုငွေ: <b>{total_amount:,} Ks</b>\n"
+        "\n──────────────\n"
+        "🍀 ကံထူးရှင်များအားလုံး ဂုဏ်ယူပါသည်!\n"
         "🌐 www.salone4d.com"
     )
 
