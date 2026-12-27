@@ -919,13 +919,27 @@ def trig_winner():
 def trig_site_winners():
     import site_winner_poster
     if request.method == "GET":
-        info = site_winner_poster.is_configured()
-        info["last_posted_key"] = site_winner_poster.get_last_posted_key()
-        info["pending_draw"] = site_winner_poster.load_pending_draw()
-        return jsonify({"status": "ok", **info}), 200
-    res = site_winner_poster.post_latest_site_winners(force=True)
-    code = 200 if res.get("ok") else 400
-    return jsonify(res), code
+        return jsonify({"status": "ok", **site_winner_poster.get_status()}), 200
+    body = request.get_json(force=True, silent=True) or {}
+    dry_run = (
+        request.args.get("dry_run", "").lower() in ("1", "true", "yes")
+        or bool(body.get("dry_run"))
+    )
+
+    def _run():
+        try:
+            site_winner_poster.post_latest_site_winners(force=True, dry_run=dry_run)
+        except Exception as e:
+            logger.error(f"trig_site_winners async error: {e}", exc_info=True)
+            site_winner_poster._set_run_status(
+                state="error",
+                finished_at=site_winner_poster._now_mmt_str(),
+                last_error=f"unhandled_exception: {str(e)[:160]}",
+                result={"ok": False, "reason": "unhandled_exception"},
+            )
+
+    threading.Thread(target=_run, daemon=True).start()
+    return jsonify({"status": "started", "dry_run": dry_run}), 202
 
 
 @app.route("/config/chatechat", methods=["POST", "GET"])

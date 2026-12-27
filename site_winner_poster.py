@@ -27,9 +27,34 @@ MYANMAR_TZ = pytz.timezone("Asia/Yangon")
 DRAW_WEEKDAYS = {2, 5, 6}  # Wednesday, Saturday, Sunday
 MAX_TELEGRAM_LEN = 3800
 
+HTTP_TIMEOUT = (6, 12)
+
 _cached_token = ""
 _token_lock = threading.Lock()
+_status_lock = threading.Lock()
 _POSTED_SITE_WINNER_KEYS = set()
+LAST_RUN_STATUS = {"state": "idle"}
+
+
+def _set_run_status(**kwargs):
+    """Thread-safe non-secret telemetry updater for /trigger/site-winners GET status."""
+    with _status_lock:
+        LAST_RUN_STATUS.update(kwargs)
+
+
+def _now_mmt_str() -> str:
+    return datetime.now(MYANMAR_TZ).isoformat()
+
+
+def get_status() -> dict:
+    with _status_lock:
+        last_run_copy = dict(LAST_RUN_STATUS)
+    return {
+        **is_configured(),
+        "last_posted_key": get_last_posted_key(),
+        "pending_draw": load_pending_draw(),
+        "last_run": last_run_copy,
+    }
 
 BASE_HEADERS = {
     "Accept": "application/json",
@@ -146,9 +171,11 @@ def get_auth_token(force_refresh: bool = False) -> str:
             "password": password,
         }
         try:
-            resp = requests.post(login_url, json=payload, headers=BASE_HEADERS, timeout=15)
+            resp = requests.post(login_url, json=payload, headers=BASE_HEADERS, timeout=HTTP_TIMEOUT)
+            _set_run_status(login_status=resp.status_code)
             if resp.status_code != 200:
                 logger.error(f"Salone4D site login failed: HTTP {resp.status_code} ({resp.text[:160]})")
+                _set_run_status(last_error=f"login_http_{resp.status_code}: {resp.text[:160]}")
                 return static_token if (not force_refresh and static_token) else ""
 
             data = resp.json() if resp.content else {}
@@ -167,10 +194,11 @@ def get_auth_token(force_refresh: bool = False) -> str:
             return ""
         except Exception as e:
             logger.error(f"Salone4D site login error: {e}")
+            _set_run_status(last_error=f"login_exception: {str(e)[:160]}")
             return ""
 
 
-def _auth_get(path: str) -> dict:
+def _auth_get(path: str, status_key: str = None) -> dict:
     """Bearer token ဖြင့် GET request ပို့ပြီး 401 ဖြစ်ပါက တစ်ကြိမ် auto re-login ပြုလုပ်သည်"""
     token = get_auth_token(force_refresh=False)
     if not token:
@@ -181,7 +209,9 @@ def _auth_get(path: str) -> dict:
         headers = dict(BASE_HEADERS)
         headers["Authorization"] = f"Bearer {token}"
         try:
-            resp = requests.get(url, headers=headers, timeout=15)
+            resp = requests.get(url, headers=headers, timeout=HTTP_TIMEOUT)
+            if status_key:
+                _set_run_status(**{status_key: resp.status_code})
             if resp.status_code == 401 and attempt == 0:
                 logger.info("Salone4D site token returned 401; refreshing token and retrying...")
                 token = get_auth_token(force_refresh=True)
@@ -191,12 +221,14 @@ def _auth_get(path: str) -> dict:
 
             if resp.status_code != 200:
                 logger.error(f"GET {path} failed: HTTP {resp.status_code} ({resp.text[:160]})")
+                _set_run_status(last_error=f"get_{path}_http_{resp.status_code}: {resp.text[:160]}")
                 return {}
 
             data = resp.json()
             return data if isinstance(data, dict) else {}
         except Exception as e:
             logger.error(f"GET {path} error: {e}")
+            _set_run_status(last_error=f"get_{path}_exception: {str(e)[:160]}")
             return {}
     return {}
 
@@ -205,7 +237,7 @@ def fetch_site_latest_result() -> dict:
     """Login မလိုဘဲ salone4d.com မှ latest-result ကို ဆွဲယူသည်"""
     url = f"{_api_base()}/four-d/game/latest-result"
     try:
-        resp = requests.get(url, headers=BASE_HEADERS, timeout=15)
+        resp = requests.get(url, headers=BASE_HEADERS, timeout=HTTP_TIMEOUT)
         if resp.status_code != 200:
             logger.error(f"fetch_site_latest_result failed: HTTP {resp.status_code} ({resp.text[:160]})")
             return None
@@ -219,7 +251,7 @@ def fetch_site_latest_result() -> dict:
 
 def fetch_latest_game_and_winners() -> tuple:
     """နောက်ဆုံးပွဲစဉ် game object နှင့် winners sections စာရင်းကို ဆွဲယူသည်"""
-    games_res = _auth_get("four-d/game/latest-game-dates")
+    games_res = _auth_get("four-d/game/latest-game-dates", status_key="games_status")
     games = games_res.get("data") if isinstance(games_res, dict) else None
     if not isinstance(games, list) or not games:
         logger.warning("No games returned from four-d/game/latest-game-dates.")
@@ -231,7 +263,7 @@ def fetch_latest_game_and_winners() -> tuple:
         logger.warning(f"Latest game entry missing id: {latest_game}")
         return None, None
 
-    winners_res = _auth_get(f"four-d/game/{game_id}/winners")
+    winners_res = _auth_get(f"four-d/game/{game_id}/winners", status_key="winners_status")
     if not isinstance(winners_res, dict) or "data" not in winners_res:
         logger.warning(f"Failed to fetch winners for game_id={game_id}.")
         return None, None
@@ -448,6 +480,8 @@ def send_group_messages(messages: list, chat_id: str = None) -> bool:
 
     url = f"https://api.telegram.org/bot{token}/sendMessage"
     all_ok = True
+    sent_count = 0
+    _set_run_status(sent_chunks=0)
 
     for i, text in enumerate(messages):
         payload = {
@@ -457,25 +491,40 @@ def send_group_messages(messages: list, chat_id: str = None) -> bool:
             "disable_web_page_preview": True,
         }
         try:
-            resp = requests.post(url, json=payload, timeout=15)
+            resp = requests.post(url, json=payload, timeout=HTTP_TIMEOUT)
+            if resp.status_code == 429:
+                retry_after = 3
+                try:
+                    retry_after = int(resp.json().get("parameters", {}).get("retry_after", 3))
+                except Exception:
+                    pass
+                wait_s = min(max(retry_after, 1) + 1, 10)
+                logger.warning(f"Telegram 429 rate limit on chunk {i + 1}; sleeping {wait_s}s and retrying once...")
+                time.sleep(wait_s)
+                resp = requests.post(url, json=payload, timeout=HTTP_TIMEOUT)
+
             data = resp.json() if resp.content else {}
             if not data.get("ok"):
                 logger.warning(f"Group sendMessage HTML failed ({data.get('description')}). Retrying plain text...")
                 payload.pop("parse_mode", None)
-                resp = requests.post(url, json=payload, timeout=15)
+                resp = requests.post(url, json=payload, timeout=HTTP_TIMEOUT)
                 data = resp.json() if resp.content else {}
 
             if data.get("ok"):
+                sent_count += 1
+                _set_run_status(sent_chunks=sent_count)
                 logger.info(f"✅ Sent site winners chunk {i + 1}/{len(messages)} to {target}")
             else:
                 logger.error(f"❌ Failed to send site winners chunk {i + 1}/{len(messages)}: {data}")
+                _set_run_status(last_error=f"tg_chunk_{i + 1}: {str(data)[:160]}")
                 all_ok = False
         except Exception as e:
             logger.error(f"❌ Exception sending site winners chunk {i + 1}/{len(messages)}: {e}")
+            _set_run_status(last_error=f"tg_chunk_{i + 1}_exc: {str(e)[:160]}")
             all_ok = False
 
         if i < len(messages) - 1:
-            time.sleep(0.5)
+            time.sleep(0.6)
 
     return all_ok
 
@@ -554,37 +603,92 @@ def _build_dedupe_key(latest_game: dict, latest_result: dict = None) -> str:
     return draw_no
 
 
-def post_latest_site_winners(force: bool = False, chat_id: str = None) -> dict:
+def _count_winners(sections: list) -> int:
+    total = 0
+    for sec in sections or []:
+        if isinstance(sec, dict) and isinstance(sec.get("winners"), list):
+            total += sum(1 for w in sec["winners"] if isinstance(w, dict))
+    return total
+
+
+def post_latest_site_winners(force: bool = False, chat_id: str = None, dry_run: bool = False) -> dict:
     """www.salone4d.com မှ နောက်ဆုံးအနိုင်ရသူစာရင်းကို ဆွဲယူပြီး Telegram Group သို့ ပို့သည်"""
+    with _status_lock:
+        LAST_RUN_STATUS.clear()
+        LAST_RUN_STATUS.update({
+            "state": "running",
+            "dry_run": bool(dry_run),
+            "started_at": _now_mmt_str(),
+            "finished_at": None,
+            "login_status": None,
+            "games_status": None,
+            "winners_status": None,
+            "total_winners": 0,
+            "chunks": 0,
+            "sent_chunks": 0,
+            "last_error": None,
+            "result": None,
+        })
+
+    def _finish(res: dict, state: str = None) -> dict:
+        final_state = state or ("done" if res.get("ok") else "error")
+        _set_run_status(state=final_state, finished_at=_now_mmt_str(), result=res)
+        return res
+
     target_group = _get_group_id(chat_id)
-    if not target_group:
-        return {"ok": False, "reason": "WINNER_GROUP_ID is not configured"}
+    if not target_group and not dry_run:
+        return _finish({"ok": False, "reason": "WINNER_GROUP_ID is not configured"})
 
     phone, password, static_token = _get_credentials()
     if not ((phone and password) or static_token):
-        return {"ok": False, "reason": "SALONE4D_SITE_PHONE/PASSWORD (or SALONE4D_SITE_TOKEN) is not configured"}
+        return _finish({"ok": False, "reason": "SALONE4D_SITE_PHONE/PASSWORD (or SALONE4D_SITE_TOKEN) is not configured"})
 
     latest_result = fetch_site_latest_result()
     latest_game, sections = fetch_latest_game_and_winners()
     if latest_game is None or sections is None:
-        return {"ok": False, "reason": "failed_to_fetch_winners"}
+        return _finish({"ok": False, "reason": "failed_to_fetch_winners"})
 
     key = _build_dedupe_key(latest_game, latest_result)
     last_key = get_last_posted_key()
-    if not force and key and (key == last_key or key in _POSTED_SITE_WINNER_KEYS):
+    if not force and not dry_run and key and (key == last_key or key in _POSTED_SITE_WINNER_KEYS):
         logger.info(f"ℹ️ Site winners for {key} already posted. Skipping duplicate.")
         clear_pending_draw()
-        return {"ok": True, "skipped": True, "reason": "already_posted", "key": key}
+        return _finish({"ok": True, "skipped": True, "reason": "already_posted", "key": key})
 
+    total_winners = _count_winners(sections)
     messages = format_winner_messages(latest_game, sections, latest_result)
+    _set_run_status(total_winners=total_winners, chunks=len(messages))
+
+    if dry_run:
+        return _finish({
+            "ok": True,
+            "dry_run": True,
+            "key": key,
+            "total_winners": total_winners,
+            "chunks": len(messages),
+            "preview": messages[0][:300] if messages else "",
+        })
+
     sent = send_group_messages(messages, chat_id=target_group)
     if not sent:
-        return {"ok": False, "reason": "telegram_send_failed", "key": key, "chunks": len(messages)}
+        return _finish({
+            "ok": False,
+            "reason": "telegram_send_failed",
+            "key": key,
+            "total_winners": total_winners,
+            "chunks": len(messages),
+        })
 
     if key:
         set_last_posted_key(key)
     clear_pending_draw()
-    return {"ok": True, "posted": True, "chunks": len(messages), "key": key}
+    return _finish({
+        "ok": True,
+        "posted": True,
+        "key": key,
+        "total_winners": total_winners,
+        "chunks": len(messages),
+    })
 
 
 def schedule_site_winner_post(result_data: dict, delay_seconds: int = None):
