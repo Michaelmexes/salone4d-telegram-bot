@@ -12,12 +12,14 @@ import json
 import logging
 import os
 import re
+import sys
 import threading
 import time
+import traceback
 from datetime import datetime, timedelta
 
+import httpx
 import pytz
-import requests
 
 import config
 
@@ -27,13 +29,20 @@ MYANMAR_TZ = pytz.timezone("Asia/Yangon")
 DRAW_WEEKDAYS = {2, 5, 6}  # Wednesday, Saturday, Sunday
 MAX_TELEGRAM_LEN = 3800
 
-HTTP_TIMEOUT = (6, 12)
+HTTPX_TIMEOUT = httpx.Timeout(connect=6.0, read=10.0, write=6.0, pool=6.0)
 
 _cached_token = ""
 _token_lock = threading.Lock()
 _status_lock = threading.Lock()
+_active_thread_id = None
 _POSTED_SITE_WINNER_KEYS = set()
-LAST_RUN_STATUS = {"state": "idle"}
+LAST_RUN_STATUS = {"state": "idle", "http_client": "httpx"}
+
+
+def _http_request(method: str, url: str, headers: dict = None, json_body: dict = None) -> httpx.Response:
+    """Fresh, strictly timed-out httpx request with no stale connection pool state."""
+    with httpx.Client(timeout=HTTPX_TIMEOUT, follow_redirects=True, http2=False) as client:
+        return client.request(method, url, headers=headers, json=json_body)
 
 
 def _set_run_status(**kwargs):
@@ -49,6 +58,16 @@ def _now_mmt_str() -> str:
 def get_status() -> dict:
     with _status_lock:
         last_run_copy = dict(LAST_RUN_STATUS)
+        tid = _active_thread_id
+
+    if last_run_copy.get("state") == "running" and tid is not None:
+        frame = sys._current_frames().get(tid)
+        if frame is not None:
+            last_run_copy["active_thread_stack"] = [
+                f"{os.path.basename(f.filename)}:{f.lineno} in {f.name}"
+                for f in traceback.extract_stack(frame)[-8:]
+            ]
+
     return {
         **is_configured(),
         "last_posted_key": get_last_posted_key(),
@@ -179,7 +198,7 @@ def get_auth_token(force_refresh: bool = False) -> str:
         }
         try:
             _set_run_status(step="login")
-            resp = requests.post(login_url, json=payload, headers=BASE_HEADERS, timeout=HTTP_TIMEOUT)
+            resp = _http_request("POST", login_url, headers=BASE_HEADERS, json_body=payload)
             _set_run_status(login_status=resp.status_code)
             if resp.status_code != 200:
                 logger.error(f"Salone4D site login failed: HTTP {resp.status_code} ({resp.text[:160]})")
@@ -217,7 +236,7 @@ def _auth_get(path: str, status_key: str = None) -> dict:
         headers = dict(BASE_HEADERS)
         headers["Authorization"] = f"Bearer {token}"
         try:
-            resp = requests.get(url, headers=headers, timeout=HTTP_TIMEOUT)
+            resp = _http_request("GET", url, headers=headers)
             if status_key:
                 _set_run_status(**{status_key: resp.status_code})
             if resp.status_code == 401 and attempt == 0:
@@ -246,7 +265,7 @@ def fetch_site_latest_result() -> dict:
     url = f"{_api_base()}/four-d/game/latest-result"
     try:
         _set_run_status(step="fetch_latest_result")
-        resp = requests.get(url, headers=BASE_HEADERS, timeout=HTTP_TIMEOUT)
+        resp = _http_request("GET", url, headers=BASE_HEADERS)
         _set_run_status(latest_result_status=resp.status_code)
         if resp.status_code != 200:
             logger.error(f"fetch_site_latest_result failed: HTTP {resp.status_code} ({resp.text[:160]})")
@@ -527,7 +546,7 @@ def send_group_messages(messages: list, chat_id: str = None) -> bool:
             "disable_web_page_preview": True,
         }
         try:
-            resp = requests.post(url, json=payload, timeout=HTTP_TIMEOUT)
+            resp = _http_request("POST", url, json_body=payload)
             if resp.status_code == 429:
                 retry_after = 3
                 try:
@@ -537,7 +556,7 @@ def send_group_messages(messages: list, chat_id: str = None) -> bool:
                 wait_s = min(max(retry_after, 1) + 1, 10)
                 logger.warning(f"Telegram 429 rate limit on chunk {i + 1}; sleeping {wait_s}s and retrying once...")
                 time.sleep(wait_s)
-                resp = requests.post(url, json=payload, timeout=HTTP_TIMEOUT)
+                resp = _http_request("POST", url, json_body=payload)
 
             data = resp.json() if resp.content else {}
 
@@ -548,13 +567,13 @@ def send_group_messages(messages: list, chat_id: str = None) -> bool:
                 payload["chat_id"] = target
                 _set_run_status(migrated_chat_id=target)
                 logger.info(f"Telegram migrated group to supergroup ID {target}; retrying chunk {i + 1}...")
-                resp = requests.post(url, json=payload, timeout=HTTP_TIMEOUT)
+                resp = _http_request("POST", url, json_body=payload)
                 data = resp.json() if resp.content else {}
 
             if not data.get("ok"):
                 logger.warning(f"Group sendMessage HTML failed ({data.get('description')}). Retrying plain text...")
                 payload.pop("parse_mode", None)
-                resp = requests.post(url, json=payload, timeout=HTTP_TIMEOUT)
+                resp = _http_request("POST", url, json_body=payload)
                 data = resp.json() if resp.content else {}
 
             if data.get("ok"):
@@ -660,10 +679,13 @@ def _count_winners(sections: list) -> int:
 
 def post_latest_site_winners(force: bool = False, chat_id: str = None, dry_run: bool = False) -> dict:
     """www.salone4d.com မှ နောက်ဆုံးအနိုင်ရသူစာရင်းကို ဆွဲယူပြီး Telegram Group သို့ ပို့သည်"""
+    global _active_thread_id
     with _status_lock:
+        _active_thread_id = threading.get_ident()
         LAST_RUN_STATUS.clear()
         LAST_RUN_STATUS.update({
             "state": "running",
+            "http_client": "httpx",
             "step": "init",
             "dry_run": bool(dry_run),
             "started_at": _now_mmt_str(),
@@ -681,66 +703,73 @@ def post_latest_site_winners(force: bool = False, chat_id: str = None, dry_run: 
         })
 
     def _finish(res: dict, state: str = None) -> dict:
+        global _active_thread_id
         final_state = state or ("done" if res.get("ok") else "error")
-        _set_run_status(state=final_state, step="done", finished_at=_now_mmt_str(), result=res)
+        with _status_lock:
+            _active_thread_id = None
+            LAST_RUN_STATUS.update(state=final_state, step="done", finished_at=_now_mmt_str(), result=res)
         return res
 
-    target_group = _get_group_id(chat_id)
-    if not target_group and not dry_run:
-        return _finish({"ok": False, "reason": "WINNER_GROUP_ID is not configured"})
+    try:
+        target_group = _get_group_id(chat_id)
+        if not target_group and not dry_run:
+            return _finish({"ok": False, "reason": "WINNER_GROUP_ID is not configured"})
 
-    phone, password, static_token = _get_credentials()
-    if not ((phone and password) or static_token):
-        return _finish({"ok": False, "reason": "SALONE4D_SITE_PHONE/PASSWORD (or SALONE4D_SITE_TOKEN) is not configured"})
+        phone, password, static_token = _get_credentials()
+        if not ((phone and password) or static_token):
+            return _finish({"ok": False, "reason": "SALONE4D_SITE_PHONE/PASSWORD (or SALONE4D_SITE_TOKEN) is not configured"})
 
-    latest_result = fetch_site_latest_result()
-    latest_game, sections = fetch_latest_game_and_winners()
-    if latest_game is None or sections is None:
-        return _finish({"ok": False, "reason": "failed_to_fetch_winners"})
+        latest_result = fetch_site_latest_result()
+        latest_game, sections = fetch_latest_game_and_winners()
+        if latest_game is None or sections is None:
+            return _finish({"ok": False, "reason": "failed_to_fetch_winners"})
 
-    key = _build_dedupe_key(latest_game, latest_result)
-    last_key = get_last_posted_key()
-    if not force and not dry_run and key and (key == last_key or key in _POSTED_SITE_WINNER_KEYS):
-        logger.info(f"ℹ️ Site winners for {key} already posted. Skipping duplicate.")
+        key = _build_dedupe_key(latest_game, latest_result)
+        last_key = get_last_posted_key()
+        if not force and not dry_run and key and (key == last_key or key in _POSTED_SITE_WINNER_KEYS):
+            logger.info(f"ℹ️ Site winners for {key} already posted. Skipping duplicate.")
+            clear_pending_draw()
+            return _finish({"ok": True, "skipped": True, "reason": "already_posted", "key": key})
+
+        _set_run_status(step="format")
+        total_winners = _count_winners(sections)
+        messages = format_winner_messages(latest_game, sections, latest_result)
+        _set_run_status(total_winners=total_winners, chunks=len(messages))
+
+        if dry_run:
+            return _finish({
+                "ok": True,
+                "dry_run": True,
+                "key": key,
+                "total_winners": total_winners,
+                "chunks": len(messages),
+                "preview": messages[0][:300] if messages else "",
+            })
+
+        _set_run_status(step="send_telegram")
+        sent = send_group_messages(messages, chat_id=target_group)
+        if not sent:
+            return _finish({
+                "ok": False,
+                "reason": "telegram_send_failed",
+                "key": key,
+                "total_winners": total_winners,
+                "chunks": len(messages),
+            })
+
+        if key:
+            set_last_posted_key(key)
         clear_pending_draw()
-        return _finish({"ok": True, "skipped": True, "reason": "already_posted", "key": key})
-
-    _set_run_status(step="format")
-    total_winners = _count_winners(sections)
-    messages = format_winner_messages(latest_game, sections, latest_result)
-    _set_run_status(total_winners=total_winners, chunks=len(messages))
-
-    if dry_run:
         return _finish({
             "ok": True,
-            "dry_run": True,
-            "key": key,
-            "total_winners": total_winners,
-            "chunks": len(messages),
-            "preview": messages[0][:300] if messages else "",
-        })
-
-    _set_run_status(step="send_telegram")
-    sent = send_group_messages(messages, chat_id=target_group)
-    if not sent:
-        return _finish({
-            "ok": False,
-            "reason": "telegram_send_failed",
+            "posted": True,
             "key": key,
             "total_winners": total_winners,
             "chunks": len(messages),
         })
-
-    if key:
-        set_last_posted_key(key)
-    clear_pending_draw()
-    return _finish({
-        "ok": True,
-        "posted": True,
-        "key": key,
-        "total_winners": total_winners,
-        "chunks": len(messages),
-    })
+    finally:
+        with _status_lock:
+            _active_thread_id = None
 
 
 def schedule_site_winner_post(result_data: dict, delay_seconds: int = None):
