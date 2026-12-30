@@ -214,6 +214,7 @@ SALONE4D_SITE_PASSWORD = os.getenv("SALONE4D_SITE_PASSWORD", "").strip()
 SALONE4D_SITE_TOKEN = os.getenv("SALONE4D_SITE_TOKEN", "").strip()
 WINNER_GROUP_ID = os.getenv("WINNER_GROUP_ID", "").strip()
 SITE_WINNER_DELAY_MINS = int(os.getenv("SITE_WINNER_DELAY_MINS", "20"))
+SITE_WINNER_START_DATE = os.getenv("SITE_WINNER_START_DATE", "2027-01-02").strip()  # Saturday 2027-01-02 မှစ၍ အလိုအလျောက် ပို့မည်
 LAST_POSTED_SITE_WINNER_FILE = "data/last_posted_site_winner_draw.txt"
 PENDING_SITE_WINNER_FILE = "data/pending_site_winner.json"
 

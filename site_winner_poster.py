@@ -95,12 +95,34 @@ def _sanitize_env(val) -> str:
 
 
 def _get_group_id(chat_id: str = None) -> str:
+    """Default target is the official channel (config.CHANNEL_ID, e.g. @salone4d) like all other scheduled jobs."""
     if chat_id:
         return _sanitize_env(chat_id)
     return _sanitize_env(
-        getattr(config, "WINNER_GROUP_ID", "")
-        or os.getenv("WINNER_GROUP_ID", "")
+        getattr(config, "CHANNEL_ID", "")
+        or os.getenv("CHANNEL_ID", "@salone4d")
     )
+
+
+def _start_date_str() -> str:
+    return _sanitize_env(
+        getattr(config, "SITE_WINNER_START_DATE", None)
+        or os.getenv("SITE_WINNER_START_DATE", "2027-01-02")
+    )
+
+
+def _is_before_start_date(now=None) -> bool:
+    """SITE_WINNER_START_DATE (YYYY-MM-DD) မတိုင်မီ ဖြစ်ပါက True ပြန်သည်"""
+    raw = _start_date_str()
+    if not raw:
+        return False
+    try:
+        start_dt = datetime.strptime(raw, "%Y-%m-%d").date()
+        current_dt = (now or datetime.now(MYANMAR_TZ)).date()
+        return current_dt < start_dt
+    except Exception as e:
+        logger.warning(f"Invalid SITE_WINNER_START_DATE '{raw}': {e}")
+        return False
 
 
 def _get_credentials() -> tuple[str, str, str]:
@@ -160,10 +182,12 @@ def normalize_phone(phone: str) -> str:
 def is_configured() -> dict:
     """Credential မဖော်ပြဘဲ configuration အခြေအနေကို ပြန်ပေးသည်"""
     phone, password, static_token = _get_credentials()
-    group_id = _get_group_id()
-    group_id_hint = f"len={len(group_id)}, starts={group_id[:4]}..." if group_id else ""
+    target = _get_group_id()
+    group_id_hint = f"len={len(target)}, starts={target[:4]}..." if target else ""
     return {
-        "group_configured": bool(group_id),
+        "target_channel": target,
+        "start_date": _start_date_str(),
+        "group_configured": bool(target),
         "group_id_hint": group_id_hint,
         "auth_configured": bool((phone and password) or static_token),
         "delay_mins": _delay_mins(),
@@ -714,9 +738,15 @@ def post_latest_site_winners(force: bool = False, chat_id: str = None, dry_run: 
         return res
 
     try:
+        if not force and not dry_run and _is_before_start_date():
+            start_d = _start_date_str()
+            logger.info(f"ℹ️ Before SITE_WINNER_START_DATE ({start_d}). Skipping site winners post.")
+            clear_pending_draw()
+            return _finish({"ok": True, "skipped": True, "reason": "before_start_date", "start_date": start_d})
+
         target_group = _get_group_id(chat_id)
         if not target_group and not dry_run:
-            return _finish({"ok": False, "reason": "WINNER_GROUP_ID is not configured"})
+            return _finish({"ok": False, "reason": "CHANNEL_ID is not configured"})
 
         phone, password, static_token = _get_credentials()
         if not ((phone and password) or static_token):
@@ -777,6 +807,10 @@ def post_latest_site_winners(force: bool = False, chat_id: str = None, dry_run: 
 
 def schedule_site_winner_post(result_data: dict, delay_seconds: int = None):
     """4D Result ထွက်ပြီး မိနစ် ၂၀ အကြာတွင် website winners ပို့ရန် timer နှင့် pending file မှတ်သားသည်"""
+    if _is_before_start_date():
+        logger.info(f"ℹ️ Before SITE_WINNER_START_DATE ({_start_date_str()}). Not scheduling site winners post.")
+        return
+
     if delay_seconds is None:
         delay_seconds = _delay_mins() * 60
 
@@ -806,6 +840,9 @@ def check_and_post_site_winners_if_due(force: bool = False) -> dict:
         return post_latest_site_winners(force=True)
 
     now = datetime.now(MYANMAR_TZ)
+
+    if _is_before_start_date(now):
+        return {"ok": True, "skipped": True, "reason": "before_start_date", "start_date": _start_date_str()}
 
     # 1. Check persisted pending draw first
     pending = load_pending_draw()
